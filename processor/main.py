@@ -1,10 +1,10 @@
 """Local video processing service. Only import videos you have rights to reuse."""
-import json, os, re, shutil, subprocess, threading, time, uuid
+import json, os, secrets, subprocess, threading, uuid
 from pathlib import Path
 from urllib.parse import urlparse
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request as FastAPIRequest
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 BASE=Path(os.environ.get("CLIP_DATA_DIR", "./clip_data")).resolve()
@@ -15,6 +15,19 @@ app=FastAPI(title="AI Viral Clip Studio processing API")
 # Set ALLOWED_ORIGIN to your deployed Worker URL in production.
 origins=[s.strip() for s in os.getenv("ALLOWED_ORIGIN","http://localhost:8787,http://localhost:5173").split(",") if s.strip()]
 app.add_middleware(CORSMiddleware,allow_origins=origins,allow_credentials=False,allow_methods=["GET","POST"],allow_headers=["Content-Type","X-API-Key"])
+
+API_KEY=os.getenv("PROCESSOR_API_KEY","").strip()
+
+@app.middleware("http")
+async def protect_api(request:FastAPIRequest,call_next):
+    if request.method == "OPTIONS":
+        return await call_next(request)
+    if request.url.path.startswith("/api/") and request.url.path != "/api/health":
+        if API_KEY and not secrets.compare_digest(request.headers.get("X-API-Key",""),API_KEY):
+            return JSONResponse(status_code=401,content={"detail":"Invalid processor API key"})
+        if not API_KEY and request.client and request.client.host not in ("127.0.0.1","::1"):
+            return JSONResponse(status_code=403,content={"detail":"Set PROCESSOR_API_KEY before remote access"})
+    return await call_next(request)
 
 class Request(BaseModel):
     url:str=Field(min_length=10,max_length=2048)
@@ -127,7 +140,7 @@ def process(jid,req):
 
 @app.get("/api/health")
 def health():
-    return {"ok":True,"service":"local-processor"}
+    return {"ok":True,"service":"local-processor","protected":bool(API_KEY)}
 
 @app.post("/api/jobs")
 def start(req:Request):
