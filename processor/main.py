@@ -1,0 +1,157 @@
+"""Local video processing service. Only import videos you have rights to reuse."""
+import json, os, re, shutil, subprocess, threading, time, uuid
+from pathlib import Path
+from urllib.parse import urlparse
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+BASE=Path(os.environ.get("CLIP_DATA_DIR", "./clip_data")).resolve()
+BASE.mkdir(parents=True,exist_ok=True)
+JOBS={}
+LOCK=threading.Lock()
+app=FastAPI(title="AI Viral Clip Studio processing API")
+# Set ALLOWED_ORIGIN to your deployed Worker URL in production.
+origins=[s.strip() for s in os.getenv("ALLOWED_ORIGIN","http://localhost:8787,http://localhost:5173").split(",") if s.strip()]
+app.add_middleware(CORSMiddleware,allow_origins=origins,allow_credentials=False,allow_methods=["GET","POST"],allow_headers=["Content-Type","X-API-Key"])
+
+class Request(BaseModel):
+    url:str=Field(min_length=10,max_length=2048)
+    duration:int=Field(default=30)
+    count:int=Field(default=5,ge=1,le=12)
+    captions:bool=True
+    rights_confirmed:bool=False
+
+def run(*args):
+    proc=subprocess.run(args,capture_output=True,text=True,timeout=3600)
+    if proc.returncode:
+        raise RuntimeError((proc.stderr or proc.stdout)[-900:])
+    return proc.stdout
+
+def authorized(url):
+    p=urlparse(url)
+    return p.scheme=="https" and p.hostname in {"youtube.com","www.youtube.com","m.youtube.com","youtu.be"}
+
+def progress(jid,**changes):
+    with LOCK:
+        JOBS[jid].update(changes)
+
+def seconds_to_srt(t):
+    millis=round(max(0,t)*1000)
+    h,millis=divmod(millis,3600000)
+    m,millis=divmod(millis,60000)
+    s,ms=divmod(millis,1000)
+    return f"{h:02}:{m:02}:{s:02},{ms:03}"
+
+def write_srt(segments,path,offset,length):
+    lines=[]
+    for seg in segments:
+        start=max(0,float(seg["start"])-offset)
+        end=min(length,float(seg["end"])-offset)
+        if end<=0 or start>=length or end<=start:continue
+        txt=str(seg["text"]).replace("\n"," ").strip()
+        if txt:lines.append(f"{len(lines)+1}\n{seconds_to_srt(start)} --> {seconds_to_srt(end)}\n{txt}\n")
+    path.write_text("\n".join(lines),encoding="utf-8")
+
+def pick_clips(segments,total,length,count):
+    """Transcript-guided heuristic ranking, not a guarantee of virality."""
+    length=min(length,total)
+    candidates=[]
+    keywords={"wow","crazy","unbelievable","secret","never","first","amazing","insane","shocking","reveal","breaking","incredible","hidden","gta","look","wait","no way","क्या","देखो","कमाल","पहली","खुलासा"}
+    step=max(8,length//3)
+    t=0
+    while t<=max(0,total-length):
+        local=[x for x in segments if x["end"]>t and x["start"]<t+length]
+        words=" ".join(x["text"] for x in local).lower()
+        tokens=words.split()
+        intensity=sum(1 for k in keywords if k in words)
+        density=min(len(tokens)/max(length,1)/2.5,1)
+        punctuation=sum(words.count(x) for x in ("!","?"))
+        score=round(28+min(intensity*9,34)+density*24+min(punctuation*3,12))
+        candidates.append((min(99,score),round(t,2)))
+        t+=step
+    if not candidates:candidates=[(40,0.0)]
+    chosen=[]
+    for score,start in sorted(candidates,key=lambda x:x[0],reverse=True):
+        if all(abs(start-other["start"])>=length*.8 for other in chosen):
+            chosen.append({"start":start,"duration":round(length,2),"score":score})
+        if len(chosen)>=count:break
+    return chosen
+
+def process(jid,req):
+    jobdir=BASE/jid
+    try:
+        progress(jid,status="downloading",message="Downloading authorized source")
+        # yt-dlp may need user-provided cookies for videos which prohibit automatic downloading.
+        run("yt-dlp","--no-playlist","--max-filesize","1500M","-f","bv*[height<=1080]+ba/b[height<=1080]/b","--merge-output-format","mp4","-o",str(jobdir/"source.%(ext)s"),req.url)
+        sources=list(jobdir.glob("source.*"))
+        if not sources:raise RuntimeError("No source video returned")
+        source=sources[0]
+        probe=json.loads(run("ffprobe","-v","error","-show_entries","format=duration","-of","json",str(source)))
+        total=float(probe["format"]["duration"])
+        if total<3:raise RuntimeError("Video too short")
+        if total>7200:raise RuntimeError("Maximum video length: 2 hours")
+        progress(jid,status="transcribing",message="Transcribing video (first run downloads model)",source_duration=round(total))
+        from faster_whisper import WhisperModel
+        model=WhisperModel(os.getenv("WHISPER_MODEL","base"),device=os.getenv("WHISPER_DEVICE","cpu"),compute_type="int8")
+        stream,info=model.transcribe(str(source),vad_filter=True,beam_size=3)
+        segs=[{"start":s.start,"end":s.end,"text":s.text.strip()} for s in stream]
+        (jobdir/"transcript.json").write_text(json.dumps(segs,ensure_ascii=False),encoding="utf-8")
+        progress(jid,status="ranking",message="Ranking potential highlights",language=info.language)
+        picks=pick_clips(segs,total,req.duration,req.count)
+        results=[]
+        for i,pick in enumerate(picks,1):
+            progress(jid,status="rendering",message=f"Rendering clip {i}/{len(picks)}")
+            clip=jobdir/f"clip-{i}.mp4"
+            duration=min(pick["duration"],total-pick["start"])
+            # Center crop keeps consistent 9:16 frame. Tracking subject is future work.
+            vf="scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1"
+            if req.captions and segs:
+                srt=jobdir/f"clip-{i}.srt"
+                write_srt(segs,srt,pick["start"],duration)
+                # srt filepath relative to cwd avoids FFmpeg escaping of platform-specific absolute paths.
+                vf+=f",subtitles=clip-{i}.srt:force_style='FontSize=18,Outline=2,Alignment=2,MarginV=140'"
+            command=["ffmpeg","-y","-ss",str(pick["start"]),"-i",source.name,"-t",str(duration),"-vf",vf,"-c:v","libx264","-preset","veryfast","-crf","24","-pix_fmt","yuv420p","-c:a","aac","-b:a","128k","-movflags","+faststart",clip.name]
+            subprocess.run(command,check=True,cwd=jobdir,capture_output=True,timeout=3600)
+            results.append({"id":i,"start":pick["start"],"duration":round(duration),"score":pick["score"],"url":f"/api/jobs/{jid}/clips/{i}"})
+            progress(jid,clips=list(results))
+        progress(jid,status="done",message="Clips ready for download",clips=results)
+    except Exception as e:
+        progress(jid,status="error",message=str(e)[:500])
+    finally:
+        # Remove original source after processing to conserve disk.
+        for item in jobdir.glob("source.*"):
+            try:item.unlink()
+            except OSError:pass
+
+@app.get("/api/health")
+def health():
+    return {"ok":True,"service":"local-processor"}
+
+@app.post("/api/jobs")
+def start(req:Request):
+    if not req.rights_confirmed:
+        raise HTTPException(400,"Confirm you own or have permission to reuse the source")
+    if not authorized(req.url):
+        raise HTTPException(400,"Provide a valid HTTPS YouTube URL")
+    if req.duration not in (30,60):
+        raise HTTPException(400,"Choose 30 or 60 seconds")
+    jid=str(uuid.uuid4())
+    (BASE/jid).mkdir()
+    with LOCK:
+        JOBS[jid]={"id":jid,"status":"queued","message":"Queued for processing","clips":[]}
+    threading.Thread(target=process,args=(jid,req),daemon=True).start()
+    return {"id":jid}
+
+@app.get("/api/jobs/{jid}")
+def status(jid:str):
+    if jid not in JOBS:raise HTTPException(404,"Job not found or server restarted")
+    return JOBS[jid]
+
+@app.get("/api/jobs/{jid}/clips/{clip_id}")
+def download(jid:str,clip_id:int):
+    if jid not in JOBS:raise HTTPException(404,"Job not found")
+    file=BASE/jid/f"clip-{clip_id}.mp4"
+    if not file.is_file():raise HTTPException(404,"Clip not ready")
+    return FileResponse(file,media_type="video/mp4",filename=f"viral-clip-{clip_id}.mp4")
