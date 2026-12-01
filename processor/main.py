@@ -1,5 +1,6 @@
 """Local video processing service. Only import videos you have rights to reuse."""
 import json, os, secrets, subprocess, threading, uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException, Request as FastAPIRequest
@@ -11,6 +12,9 @@ BASE=Path(os.environ.get("CLIP_DATA_DIR", "./clip_data")).resolve()
 BASE.mkdir(parents=True,exist_ok=True)
 JOBS={}
 LOCK=threading.Lock()
+# Run only one expensive transcription/render pipeline at a time.
+EXECUTOR=ThreadPoolExecutor(max_workers=1,thread_name_prefix="clip-processor")
+MAX_QUEUED_JOBS=3
 app=FastAPI(title="AI Viral Clip Studio processing API")
 # Set ALLOWED_ORIGIN to your deployed Worker URL in production.
 origins=[s.strip() for s in os.getenv("ALLOWED_ORIGIN","http://localhost:8787,http://localhost:5173").split(",") if s.strip()]
@@ -74,7 +78,8 @@ def pick_clips(segments,total,length,count):
     keywords={"wow","crazy","unbelievable","secret","never","first","amazing","insane","shocking","reveal","breaking","incredible","hidden","gta","look","wait","no way","क्या","देखो","कमाल","पहली","खुलासा"}
     step=max(8,length//3)
     t=0
-    while t<=max(0,total-length):
+    last_start=max(0,total-length)
+    while t<=last_start:
         local=[x for x in segments if x["end"]>t and x["start"]<t+length]
         words=" ".join(x["text"] for x in local).lower()
         tokens=words.split()
@@ -84,6 +89,14 @@ def pick_clips(segments,total,length,count):
         score=round(28+min(intensity*9,34)+density*24+min(punctuation*3,12))
         candidates.append((min(99,score),round(t,2)))
         t+=step
+    if not candidates or candidates[-1][1] != round(last_start,2):
+        t=last_start
+        local=[x for x in segments if x["end"]>t and x["start"]<t+length]
+        words=" ".join(x["text"] for x in local).lower()
+        density=min(len(words.split())/max(length,1)/2.5,1)
+        intensity=sum(1 for k in keywords if k in words)
+        punctuation=sum(words.count(x) for x in ("!","?"))
+        candidates.append((min(99,round(28+min(intensity*9,34)+density*24+min(punctuation*3,12))),round(t,2)))
     if not candidates:candidates=[(40,0.0)]
     chosen=[]
     for score,start in sorted(candidates,key=lambda x:x[0],reverse=True):
@@ -98,7 +111,7 @@ def process(jid,req):
         progress(jid,status="downloading",message="Downloading authorized source")
         # yt-dlp may need user-provided cookies for videos which prohibit automatic downloading.
         run("yt-dlp","--no-playlist","--max-filesize","1500M","-f","bv*[height<=1080]+ba/b[height<=1080]/b","--merge-output-format","mp4","-o",str(jobdir/"source.%(ext)s"),req.url)
-        sources=list(jobdir.glob("source.*"))
+        sources=[p for p in jobdir.glob("source.*") if p.suffix.lower() in {".mp4",".mkv",".webm",".mov"}]
         if not sources:raise RuntimeError("No source video returned")
         source=sources[0]
         probe=json.loads(run("ffprobe","-v","error","-show_entries","format=duration","-of","json",str(source)))
@@ -126,7 +139,9 @@ def process(jid,req):
                 # srt filepath relative to cwd avoids FFmpeg escaping of platform-specific absolute paths.
                 vf+=f",subtitles=clip-{i}.srt:force_style='FontSize=18,Outline=2,Alignment=2,MarginV=140'"
             command=["ffmpeg","-y","-ss",str(pick["start"]),"-i",source.name,"-t",str(duration),"-vf",vf,"-c:v","libx264","-preset","veryfast","-crf","24","-pix_fmt","yuv420p","-c:a","aac","-b:a","128k","-movflags","+faststart",clip.name]
-            subprocess.run(command,check=True,cwd=jobdir,capture_output=True,timeout=3600)
+            rendered=subprocess.run(command,cwd=jobdir,capture_output=True,text=True,timeout=3600)
+            if rendered.returncode:
+                raise RuntimeError("FFmpeg rendering failed: "+(rendered.stderr or rendered.stdout)[-1000:])
             results.append({"id":i,"start":pick["start"],"duration":round(duration),"score":pick["score"],"url":f"/api/jobs/{jid}/clips/{i}"})
             progress(jid,clips=list(results))
         progress(jid,status="done",message="Clips ready for download",clips=results)
@@ -150,21 +165,27 @@ def start(req:Request):
         raise HTTPException(400,"Provide a valid HTTPS YouTube URL")
     if req.duration not in (30,60):
         raise HTTPException(400,"Choose 30 or 60 seconds")
-    jid=str(uuid.uuid4())
-    (BASE/jid).mkdir()
     with LOCK:
+        active=sum(job["status"] not in ("done","error") for job in JOBS.values())
+        if active>=MAX_QUEUED_JOBS:
+            raise HTTPException(429,"Processor busy: maximum 3 queued/running jobs. Retry after one finishes.")
+        jid=str(uuid.uuid4())
+        (BASE/jid).mkdir()
         JOBS[jid]={"id":jid,"status":"queued","message":"Queued for processing","clips":[]}
-    threading.Thread(target=process,args=(jid,req),daemon=True).start()
+    EXECUTOR.submit(process,jid,req)
     return {"id":jid}
 
 @app.get("/api/jobs/{jid}")
 def status(jid:str):
-    if jid not in JOBS:raise HTTPException(404,"Job not found or server restarted")
-    return JOBS[jid]
+    with LOCK:
+        job=JOBS.get(jid)
+        if job is None:raise HTTPException(404,"Job not found or server restarted")
+        return dict(job)
 
 @app.get("/api/jobs/{jid}/clips/{clip_id}")
 def download(jid:str,clip_id:int):
-    if jid not in JOBS:raise HTTPException(404,"Job not found")
+    with LOCK:
+        if jid not in JOBS:raise HTTPException(404,"Job not found")
     file=BASE/jid/f"clip-{clip_id}.mp4"
     if not file.is_file():raise HTTPException(404,"Clip not ready")
     return FileResponse(file,media_type="video/mp4",filename=f"viral-clip-{clip_id}.mp4")
